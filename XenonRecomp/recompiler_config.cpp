@@ -84,11 +84,20 @@ void RecompilerConfig::Load(const std::string_view& configFilePath)
                     auto& table = *entry.as_table();
                     RecompilerSwitchTable switchTable;
                     switchTable.r = *table["r"].value<uint32_t>();
+                    const uint32_t switchBase = *table["base"].value<uint32_t>();
+                    if (auto def = table["default"].value<uint32_t>())
+                    {
+                        switchTable.defaultLabel = *def;
+                    }
+                    else
+                    {
+                        fmt::println("WARNING: switch at 0x{:X} has no default label; analysis may undersize the function", switchBase);
+                    }
                     for (auto& label : *table["labels"].as_array())
                     {
                         switchTable.labels.push_back(*label.value<uint32_t>());
                     }
-                    switchTables.emplace(*table["base"].value<uint32_t>(), std::move(switchTable));
+                    switchTables.emplace(switchBase, std::move(switchTable));
                 }
             }
         }

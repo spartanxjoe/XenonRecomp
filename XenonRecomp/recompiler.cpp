@@ -315,6 +315,71 @@ bool Recompiler::LoadConfig(const std::string_view& configFilePath)
 
 void Recompiler::Analyse()
 {
+    // Build BCTR-keyed switch map for Function::Analyze (PR #185 shape).
+    // TOML switch tables are keyed by pattern base; the walker keys by bctr VA.
+    AnalyzerSwitchTableMap analyzerSwitchMap;
+    size_t switchTablesTotal = config.switchTables.size();
+    size_t switchTablesMapped = 0;
+
+    auto findBctrVa = [&](uint32_t patternBase) -> uint32_t
+        {
+            const auto* section = [&]() -> const Section*
+                {
+                    for (const auto& s : image.sections)
+                    {
+                        if ((s.flags & SectionFlags_Code) &&
+                            patternBase >= s.base && patternBase < s.base + s.size)
+                            return &s;
+                    }
+                    return nullptr;
+                }();
+            if (!section)
+                return 0;
+
+            const size_t offset = patternBase - section->base;
+            const size_t maxBytes = section->size - offset;
+            const size_t maxInsns = std::min<size_t>(32, maxBytes / 4);
+            const auto* code = reinterpret_cast<const uint32_t*>(section->data + offset);
+
+            for (size_t i = 0; i < maxInsns; ++i)
+            {
+                const uint32_t instruction = ByteSwap(code[i]);
+                const uint32_t op = PPC_OP(instruction);
+                const uint32_t xop = PPC_XOP(instruction);
+                // Unconditional bctr (not blr): CTR form, xop 528, BO bit4 set.
+                if (op == PPC_OP_CTR && xop == 528 && (PPC_BO(instruction) & 0x10))
+                    return patternBase + static_cast<uint32_t>(i * 4);
+            }
+            return 0;
+        };
+
+    for (const auto& [patternBase, table] : config.switchTables)
+    {
+        const uint32_t bctrVa = findBctrVa(patternBase);
+        if (bctrVa == 0)
+        {
+            fmt::println("WARNING: no bctr within 32 insns of switch base 0x{:X}; skipping analyzer map entry", patternBase);
+            continue;
+        }
+
+        AnalyzerSwitchTable entry;
+        entry.defaultLabel = table.defaultLabel;
+        entry.labels = table.labels;
+        if (entry.defaultLabel == 0)
+        {
+            fmt::println("WARNING: switch base 0x{:X} (bctr 0x{:X}) has no default; case labels only", patternBase, bctrVa);
+        }
+
+        analyzerSwitchMap.emplace(bctrVa, std::move(entry));
+        ++switchTablesMapped;
+    }
+
+    fmt::println("Switch tables: {}, successfully mapped to bctr: {}", switchTablesTotal, switchTablesMapped);
+    stats.notes.push_back(fmt::format("switch tables: {}, mapped to bctr: {}", switchTablesTotal, switchTablesMapped));
+
+    const AnalyzerSwitchTableMap* switchMapPtr =
+        analyzerSwitchMap.empty() ? nullptr : &analyzerSwitchMap;
+
     for (size_t i = 14; i < 128; i++)
     {
         if (i < 32)
@@ -410,6 +475,53 @@ void Recompiler::Analyse()
                 f.base = fn.BeginAddress;
                 f.size = fn.FunctionLength * 4;
 
+                // Switch-aware refine: .pdata often ends at bctr before case bodies.
+                // Expand only to cover labels of switches whose bctr is inside the
+                // original .pdata span, then re-Analyze within that clamped window
+                // (never the entire remainder of .text — that balloons output).
+                if (switchMapPtr)
+                {
+                    for (const auto& section : image.sections)
+                    {
+                        if (!(section.flags & SectionFlags_Code))
+                            continue;
+                        if (f.base < section.base || f.base >= section.base + section.size)
+                            continue;
+
+                        const size_t sectionEnd = section.base + section.size;
+                        size_t end = f.base + f.size;
+                        for (const auto& [bctrVa, entry] : *switchMapPtr)
+                        {
+                            if (bctrVa < f.base || bctrVa >= f.base + f.size)
+                                continue;
+                            auto bump = [&](uint32_t lab)
+                                {
+                                    if (lab >= f.base && lab < sectionEnd)
+                                    {
+                                        const size_t cand = static_cast<size_t>(lab) + 4;
+                                        if (cand > end)
+                                            end = cand;
+                                    }
+                                };
+                            for (uint32_t lab : entry.labels)
+                                bump(lab);
+                            if (entry.defaultLabel)
+                                bump(entry.defaultLabel);
+                        }
+                        // Modest headroom for case bodies after the last label.
+                        end += 0x400;
+                        if (end > sectionEnd)
+                            end = sectionEnd;
+
+                        const size_t maxSize = end - f.base;
+                        const uint8_t* code = section.data + (f.base - section.base);
+                        auto refined = Function::Analyze(code, maxSize, f.base, switchMapPtr);
+                        if (refined.size > f.size)
+                            f.size = refined.size;
+                        break;
+                    }
+                }
+
                 image.symbols.emplace(fmt::format("sub_{:X}", f.base), f.base, f.size, Symbol_Function);
             }
         }
@@ -440,7 +552,7 @@ void Recompiler::Analyse()
                 if (address >= section.base && address < section.base + section.size && image.symbols.find(address) == image.symbols.end())
                 {
                     auto data = section.data + address - section.base;
-                    auto& fn = functions.emplace_back(Function::Analyze(data, section.base + section.size - address, address));
+                    auto& fn = functions.emplace_back(Function::Analyze(data, section.base + section.size - address, address, switchMapPtr));
                     image.symbols.emplace(fmt::format("sub_{:X}", fn.base), fn.base, fn.size, Symbol_Function);
                 }
             }
@@ -469,7 +581,7 @@ void Recompiler::Analyse()
             }
             else
             {
-                auto& fn = functions.emplace_back(Function::Analyze(data, dataEnd - data, base));
+                auto& fn = functions.emplace_back(Function::Analyze(data, dataEnd - data, base, switchMapPtr));
                 image.symbols.emplace(fmt::format("sub_{:X}", fn.base), fn.base, fn.size, Symbol_Function);
 
                 base += fn.size;
