@@ -49,6 +49,10 @@ struct RecompilerConfig
     uint32_t saveVmx64Address = 0;
     uint32_t longJmpAddress = 0;
     uint32_t setJmpAddress = 0;
+    // When true (default), scan the XEX for rest/save helper prologues if addresses are 0.
+    bool autoDetectSaveRestore = true;
+    // Write recomp_report.json next to the TOML (default true).
+    bool writeReport = true;
     std::unordered_map<uint32_t, uint32_t> functions;
     std::unordered_map<uint32_t, uint32_t> invalidInstructions;
     std::unordered_map<uint32_t, RecompilerMidAsmHook> midAsmHooks;

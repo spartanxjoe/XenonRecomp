@@ -155,7 +155,9 @@ restvmx_64_address = 0x831B377C
 savevmx_64_address = 0x831B34E4
 ```
 
-Xbox 360 binaries feature specialized register restore & save functions that act similarly to switch case fallthroughs. Every function that utilizes non-volatile registers either has an inlined version of these functions or explicitly calls them. The recompiler requires the starting address of each restore/save function in the TOML file to recompile them correctly. These functions could likely be auto-detected, but there is currently no mechanism for it.
+Xbox 360 binaries feature specialized register restore & save functions that act similarly to switch case fallthroughs. Every function that utilizes non-volatile registers either has an inlined version of these functions or explicitly calls them. The recompiler needs the starting address of each restore/save function to recompile them correctly.
+
+If you **omit** any of these addresses (or set them to `0`), XenonRecomp will try to **auto-detect** them by scanning code sections for the byte patterns below (`auto_detect_save_restore = true` by default). Matches are printed as `AUTO: __restgprlr_14 = 0x...`. Always override in TOML if multiple matches are reported.
 
 Property|Description|Byte Pattern
 -|-|-
@@ -247,9 +249,44 @@ XenonRecomp [input testing directory path] [input PPC context header file path] 
 
 Once the files are generated, refresh XenonTests' CMake cache to make them appear in the project. The tests can then be executed to compare the results of instructions against the expected values.
 
+#### Auto-detect & report
+
+```toml
+auto_detect_save_restore = true  # default
+write_report = true              # default; writes recomp_report.json next to the TOML
+```
+
+`out_directory_path` is created automatically if it does not exist. After a successful recompile, `recomp_report.json` summarizes function counts, unrecognized instructions, and switch-table errors.
+
+## FAQ
+
+### Why is there no playable .exe after running XenonRecomp?
+
+XenonRecomp only translates guest **CPU** code to C++. A playable port also needs a **runtime** (kernel HLE, memory, GPU via [XenosRecomp](https://github.com/hedge-dev/XenosRecomp), audio, FS, input, etc.). Study [UnleashedRecomp](https://github.com/hedge-dev/UnleashedRecomp) as the reference project shape.
+
+### XenonAnalyse wrote an empty jump-table TOML
+
+Jump-table patterns vary by compiler version. The built-in scanners match several Unleashed-era patterns; other games may need new patterns or hand-authored switch tables. Missing tables cause incorrect control flow around `bctr`.
+
+### Rest/save addresses are “unspecified”
+
+Either let auto-detect run (default), or locate the prologues with the byte patterns in the table above (e.g. in a hex editor / Ghidra).
+
+### Build fails / which compiler?
+
+Use **Clang 18+**. See [CONTRIBUTING.md](CONTRIBUTING.md) for setup. Generated guest code also expects Clang for the weak/alias hook technique and VMX intrinsics path.
+
 ## Building
 
 The project requires CMake 3.20 or later and Clang 18 or later to build. Since the repository includes submodules, ensure you clone it recursively.
+
+```bash
+git clone --recursive https://github.com/hedge-dev/XenonRecomp.git
+cmake -S XenonRecomp -B XenonRecomp/build -G Ninja \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++
+cmake --build XenonRecomp/build
+```
 
 Compilers other than Clang have not been tested and are not recommended, including for recompilation output. The project relies on compiler-specific intrinsics and techniques that may not function correctly on other compilers, and many optimization methods depend on Clang's code generation.
 

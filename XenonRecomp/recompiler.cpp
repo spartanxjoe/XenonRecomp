@@ -1,6 +1,8 @@
 #include "pch.h"
 #include "recompiler.h"
 #include <xex_patcher.h>
+#include <cstring>
+#include <system_error>
 
 static uint64_t ComputeMask(uint32_t mstart, uint32_t mstop)
 {
@@ -10,9 +12,209 @@ static uint64_t ComputeMask(uint32_t mstart, uint32_t mstop)
     return mstart <= mstop ? value : ~value;
 }
 
+namespace
+{
+    // Byte patterns from CRT prologues (big-endian instruction bytes as stored in XEX).
+    // See README "Register Restore & Save Functions".
+    struct SaveRestorePattern
+    {
+        const char* name;
+        uint32_t RecompilerConfig::* field;
+        const uint8_t* bytes;
+        size_t size;
+    };
+
+    // ld r14, -0x98(r1)
+    static constexpr uint8_t kRestGpr14[] = { 0xE9, 0xC1, 0xFF, 0x68 };
+    // std r14, -0x98(r1)
+    static constexpr uint8_t kSaveGpr14[] = { 0xF9, 0xC1, 0xFF, 0x68 };
+    // lfd f14, -0x90(r12)
+    static constexpr uint8_t kRestFpr14[] = { 0xC9, 0xCC, 0xFF, 0x70 };
+    // stfd f14, -0x90(r12)
+    static constexpr uint8_t kSaveFpr14[] = { 0xD9, 0xCC, 0xFF, 0x70 };
+    // li r11, -0x120; lvx v14, r11, r12
+    static constexpr uint8_t kRestVmx14[] = { 0x39, 0x60, 0xFE, 0xE0, 0x7D, 0xCB, 0x60, 0xCE };
+    // li r11, -0x120; stvx v14, r11, r12
+    static constexpr uint8_t kSaveVmx14[] = { 0x39, 0x60, 0xFE, 0xE0, 0x7D, 0xCB, 0x61, 0xCE };
+    // li r11, -0x400; lvx128 v64, r11, r12
+    static constexpr uint8_t kRestVmx64[] = { 0x39, 0x60, 0xFC, 0x00, 0x10, 0x0B, 0x60, 0xCB };
+    // li r11, -0x400; stvx128 v64, r11, r12
+    static constexpr uint8_t kSaveVmx64[] = { 0x39, 0x60, 0xFC, 0x00, 0x10, 0x0B, 0x61, 0xCB };
+
+    static uint32_t FindFirstPattern(const Image& image, const uint8_t* pattern, size_t patternSize, size_t& matchCount)
+    {
+        matchCount = 0;
+        uint32_t first = 0;
+
+        for (const auto& section : image.sections)
+        {
+            if (!(section.flags & SectionFlags_Code) || section.size < patternSize)
+                continue;
+
+            for (size_t i = 0; i + patternSize <= section.size; i += 4)
+            {
+                if (memcmp(section.data + i, pattern, patternSize) == 0)
+                {
+                    const uint32_t va = static_cast<uint32_t>(section.base + i);
+                    if (matchCount == 0)
+                        first = va;
+                    ++matchCount;
+                }
+            }
+        }
+
+        return first;
+    }
+}
+
+void Recompiler::AutoDetectSaveRestoreHelpers()
+{
+    if (!config.autoDetectSaveRestore)
+        return;
+
+    const SaveRestorePattern patterns[] = {
+        { "__restgprlr_14", &RecompilerConfig::restGpr14Address, kRestGpr14, sizeof(kRestGpr14) },
+        { "__savegprlr_14", &RecompilerConfig::saveGpr14Address, kSaveGpr14, sizeof(kSaveGpr14) },
+        { "__restfpr_14", &RecompilerConfig::restFpr14Address, kRestFpr14, sizeof(kRestFpr14) },
+        { "__savefpr_14", &RecompilerConfig::saveFpr14Address, kSaveFpr14, sizeof(kSaveFpr14) },
+        { "__restvmx_14", &RecompilerConfig::restVmx14Address, kRestVmx14, sizeof(kRestVmx14) },
+        { "__savevmx_14", &RecompilerConfig::saveVmx14Address, kSaveVmx14, sizeof(kSaveVmx14) },
+        { "__restvmx_64", &RecompilerConfig::restVmx64Address, kRestVmx64, sizeof(kRestVmx64) },
+        { "__savevmx_64", &RecompilerConfig::saveVmx64Address, kSaveVmx64, sizeof(kSaveVmx64) },
+    };
+
+    for (const auto& pat : patterns)
+    {
+        uint32_t& field = config.*(pat.field);
+        if (field != 0)
+            continue;
+
+        size_t matchCount = 0;
+        const uint32_t found = FindFirstPattern(image, pat.bytes, pat.size, matchCount);
+        if (found != 0)
+        {
+            field = found;
+            fmt::println("AUTO: {} = 0x{:X} ({} match{})",
+                pat.name, found, matchCount, matchCount == 1 ? "" : "es");
+            stats.notes.push_back(fmt::format("auto-detected {} at 0x{:X}", pat.name, found));
+            if (matchCount > 1)
+            {
+                fmt::println("WARNING: multiple matches for {}; using first. Override in TOML if wrong.", pat.name);
+                stats.notes.push_back(fmt::format("multiple matches for {}", pat.name));
+            }
+        }
+    }
+}
+
+bool Recompiler::ValidateConfig()
+{
+    bool ok = true;
+
+    if (config.filePath.empty())
+    {
+        fmt::println("ERROR: main.file_path is required");
+        ok = false;
+    }
+
+    if (config.outDirectoryPath.empty())
+    {
+        fmt::println("ERROR: main.out_directory_path is required");
+        ok = false;
+    }
+    else
+    {
+        std::filesystem::path outPath = config.directoryPath;
+        outPath /= config.outDirectoryPath;
+        std::error_code ec;
+        std::filesystem::create_directories(outPath, ec);
+        if (ec)
+        {
+            fmt::println("ERROR: Unable to create out_directory_path '{}': {}", outPath.string(), ec.message());
+            ok = false;
+        }
+    }
+
+    auto requireAddr = [&](uint32_t addr, const char* name)
+        {
+            if (addr == 0)
+            {
+                fmt::println("ERROR: {} address is unspecified (set in TOML or enable auto_detect_save_restore)", name);
+                ok = false;
+            }
+        };
+
+    requireAddr(config.restGpr14Address, "__restgprlr_14");
+    requireAddr(config.saveGpr14Address, "__savegprlr_14");
+    requireAddr(config.restFpr14Address, "__restfpr_14");
+    requireAddr(config.saveFpr14Address, "__savefpr_14");
+    requireAddr(config.restVmx14Address, "__restvmx_14");
+    requireAddr(config.saveVmx14Address, "__savevmx_14");
+    requireAddr(config.restVmx64Address, "__restvmx_64");
+    requireAddr(config.saveVmx64Address, "__savevmx_64");
+
+    return ok;
+}
+
+void Recompiler::WriteReport() const
+{
+    if (!config.writeReport)
+        return;
+
+    std::filesystem::path reportPath = config.directoryPath;
+    reportPath /= "recomp_report.json";
+
+    std::ofstream stream(reportPath);
+    if (!stream.good())
+    {
+        fmt::println("WARNING: Unable to write {}", reportPath.string());
+        return;
+    }
+
+    stream << "{\n";
+    stream << fmt::format("  \"function_count\": {},\n", stats.functionCount);
+    stream << fmt::format("  \"switch_table_count\": {},\n", stats.switchTableCount);
+    stream << fmt::format("  \"unrecognized_instructions\": {},\n", stats.unrecognizedInstructions);
+    stream << fmt::format("  \"decode_failures\": {},\n", stats.decodeFailures);
+    stream << fmt::format("  \"switch_outside_function\": {},\n", stats.switchOutsideFunction);
+    stream << fmt::format("  \"premature_function_ends\": {},\n", stats.prematureFunctionEnds);
+    stream << fmt::format("  \"restgprlr_14\": \"0x{:X}\",\n", config.restGpr14Address);
+    stream << fmt::format("  \"savegprlr_14\": \"0x{:X}\",\n", config.saveGpr14Address);
+    stream << fmt::format("  \"restfpr_14\": \"0x{:X}\",\n", config.restFpr14Address);
+    stream << fmt::format("  \"savefpr_14\": \"0x{:X}\",\n", config.saveFpr14Address);
+    stream << fmt::format("  \"restvmx_14\": \"0x{:X}\",\n", config.restVmx14Address);
+    stream << fmt::format("  \"savevmx_14\": \"0x{:X}\",\n", config.saveVmx14Address);
+    stream << fmt::format("  \"restvmx_64\": \"0x{:X}\",\n", config.restVmx64Address);
+    stream << fmt::format("  \"savevmx_64\": \"0x{:X}\",\n", config.saveVmx64Address);
+    stream << "  \"notes\": [\n";
+    for (size_t i = 0; i < stats.notes.size(); ++i)
+    {
+        // Escape quotes in notes for valid JSON.
+        std::string escaped;
+        escaped.reserve(stats.notes[i].size());
+        for (char c : stats.notes[i])
+        {
+            if (c == '"' || c == '\\')
+                escaped.push_back('\\');
+            escaped.push_back(c);
+        }
+        stream << fmt::format("    \"{}\"{}", escaped, i + 1 < stats.notes.size() ? "," : "");
+        stream << "\n";
+    }
+    stream << "  ]\n";
+    stream << "}\n";
+
+    fmt::println("Wrote {}", reportPath.string());
+}
+
 bool Recompiler::LoadConfig(const std::string_view& configFilePath)
 {
     config.Load(configFilePath);
+
+    if (config.filePath.empty())
+    {
+        fmt::println("ERROR: main.file_path is unspecified");
+        return false;
+    }
 
     std::vector<uint8_t> file;
     if (!config.patchedFilePath.empty())
@@ -20,7 +222,13 @@ bool Recompiler::LoadConfig(const std::string_view& configFilePath)
 
     if (file.empty())
     {
-        file = LoadFile((config.directoryPath + config.filePath).c_str());
+        const std::string xexPath = config.directoryPath + config.filePath;
+        file = LoadFile(xexPath.c_str());
+        if (file.empty())
+        {
+            fmt::println("ERROR: Unable to load XEX file '{}'", xexPath);
+            return false;
+        }
 
         if (!config.patchFilePath.empty())
         {
@@ -90,6 +298,18 @@ bool Recompiler::LoadConfig(const std::string_view& configFilePath)
     }
 
     image = Image::ParseImage(file.data(), file.size());
+    if (!image.data || image.size == 0 || image.sections.empty())
+    {
+        fmt::println("ERROR: Failed to parse XEX/ELF image (unsupported or corrupt file)");
+        return false;
+    }
+
+    AutoDetectSaveRestoreHelpers();
+
+    if (!ValidateConfig())
+        return false;
+
+    stats.switchTableCount = config.switchTables.size();
     return true;
 }
 
@@ -174,23 +394,30 @@ void Recompiler::Analyse()
         image.symbols.emplace(fmt::format("sub_{:X}", address), address, size, Symbol_Function);
     }
 
-    auto& pdata = *image.Find(".pdata");
-    size_t count = pdata.size / sizeof(IMAGE_CE_RUNTIME_FUNCTION);
-    auto* pf = (IMAGE_CE_RUNTIME_FUNCTION*)pdata.data;
-    for (size_t i = 0; i < count; i++)
+    if (const Section* pdata = image.Find(".pdata"))
     {
-        auto fn = pf[i];
-        fn.BeginAddress = ByteSwap(fn.BeginAddress);
-        fn.Data = ByteSwap(fn.Data);
-
-        if (image.symbols.find(fn.BeginAddress) == image.symbols.end())
+        size_t count = pdata->size / sizeof(IMAGE_CE_RUNTIME_FUNCTION);
+        auto* pf = (IMAGE_CE_RUNTIME_FUNCTION*)pdata->data;
+        for (size_t i = 0; i < count; i++)
         {
-            auto& f = functions.emplace_back();
-            f.base = fn.BeginAddress;
-            f.size = fn.FunctionLength * 4;
+            auto fn = pf[i];
+            fn.BeginAddress = ByteSwap(fn.BeginAddress);
+            fn.Data = ByteSwap(fn.Data);
 
-            image.symbols.emplace(fmt::format("sub_{:X}", f.base), f.base, f.size, Symbol_Function);
+            if (image.symbols.find(fn.BeginAddress) == image.symbols.end())
+            {
+                auto& f = functions.emplace_back();
+                f.base = fn.BeginAddress;
+                f.size = fn.FunctionLength * 4;
+
+                image.symbols.emplace(fmt::format("sub_{:X}", f.base), f.base, f.size, Symbol_Function);
+            }
         }
+    }
+    else
+    {
+        fmt::println("WARNING: .pdata section not found; function discovery relies on branch analysis and explicit TOML entries");
+        stats.notes.push_back(".pdata section missing");
     }
 
     for (const auto& section : image.sections)
@@ -252,6 +479,8 @@ void Recompiler::Analyse()
     }
 
     std::sort(functions.begin(), functions.end(), [](auto& lhs, auto& rhs) { return lhs.base < rhs.base; });
+    stats.functionCount = functions.size();
+    fmt::println("Analysed {} functions", functions.size());
 }
 
 bool Recompiler::Recompile(
@@ -619,6 +848,7 @@ bool Recompiler::Recompile(
                 {
                     println("\t\t// ERROR: 0x{:X}", label);
                     fmt::println("ERROR: Switch case at {:X} is trying to jump outside function: {:X}", base, label);
+                    ++stats.switchOutsideFunction;
                     println("\t\treturn;");
                 }
                 else
@@ -2419,7 +2649,10 @@ bool Recompiler::Recompile(const Function& fn)
             println("\t// {}", insn.op_str);
 #if 1
             if (*data != 0)
+            {
                 fmt::println("Unable to decode instruction {:X} at {:X}", *data, base);
+                ++stats.decodeFailures;
+            }
 #endif
         }
         else
@@ -2430,6 +2663,7 @@ bool Recompiler::Recompile(const Function& fn)
             if (!Recompile(fn, base, insn, data, switchTable, localVariables, csrState))
             {
                 fmt::println("Unrecognized instruction at 0x{:X}: {}", base, insn.opcode->name);
+                ++stats.unrecognizedInstructions;
                 allRecompiled = false;
             }
         }
@@ -2440,7 +2674,10 @@ bool Recompiler::Recompile(const Function& fn)
 
 #if 0
     if (insn.opcode == nullptr || (insn.opcode->id != PPC_INST_B && insn.opcode->id != PPC_INST_BCTR && insn.opcode->id != PPC_INST_BLR))
+    {
         fmt::println("Function at {:X} ends prematurely with instruction {} at {:X}", fn.base, insn.opcode != nullptr ? insn.opcode->name : "INVALID", base - 4);
+        ++stats.prematureFunctionEnds;
+    }
 #endif
 
     println("}}\n");
@@ -2611,12 +2848,14 @@ void Recompiler::Recompile(const std::filesystem::path& headerFilePath)
         }
 
         if ((i % 2048) == 0 || (i == (functions.size() - 1)))
-            fmt::println("Recompiling functions... {}%", static_cast<float>(i + 1) / functions.size() * 100.0f);
+            fmt::println("Recompiling functions... {}% ({}/{})",
+                static_cast<float>(i + 1) / functions.size() * 100.0f, i + 1, functions.size());
 
         Recompile(functions[i]);
     }
 
     SaveCurrentOutData();
+    WriteReport();
 }
 
 void Recompiler::SaveCurrentOutData(const std::string_view& name)
@@ -2634,19 +2873,21 @@ void Recompiler::SaveCurrentOutData(const std::string_view& name)
         bool shouldWrite = true;
 
         // Check if an identical file already exists first to not trigger recompilation
-        std::string directoryPath = config.directoryPath;
-        if (!directoryPath.empty())
-            directoryPath += "/";
+        std::filesystem::path outDir = config.directoryPath;
+        outDir /= config.outDirectoryPath;
 
-        std::string filePath = fmt::format("{}{}/{}", directoryPath, config.outDirectoryPath, name.empty() ? cppName : name);
-        FILE* f = fopen(filePath.c_str(), "rb");
+        std::error_code ec;
+        std::filesystem::create_directories(outDir, ec);
+
+        std::filesystem::path filePath = outDir / (name.empty() ? cppName : std::string(name));
+        FILE* f = fopen(filePath.string().c_str(), "rb");
         if (f)
         {
             static std::vector<uint8_t> temp;
 
             fseek(f, 0, SEEK_END);
             long fileSize = ftell(f);
-            if (fileSize == out.size())
+            if (fileSize >= 0 && static_cast<size_t>(fileSize) == out.size())
             {
                 fseek(f, 0, SEEK_SET);
                 temp.resize(fileSize);
@@ -2659,7 +2900,13 @@ void Recompiler::SaveCurrentOutData(const std::string_view& name)
 
         if (shouldWrite)
         {
-            f = fopen(filePath.c_str(), "wb");
+            f = fopen(filePath.string().c_str(), "wb");
+            if (!f)
+            {
+                fmt::println("ERROR: Unable to open '{}' for writing", filePath.string());
+                out.clear();
+                return;
+            }
             fwrite(out.data(), 1, out.size(), f);
             fclose(f);
         }

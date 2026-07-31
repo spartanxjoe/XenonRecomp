@@ -25,6 +25,17 @@ enum class CSRState
     VMX
 };
 
+struct RecompilerStats
+{
+    size_t functionCount = 0;
+    size_t switchTableCount = 0;
+    size_t unrecognizedInstructions = 0;
+    size_t decodeFailures = 0;
+    size_t switchOutsideFunction = 0;
+    size_t prematureFunctionEnds = 0;
+    std::vector<std::string> notes;
+};
+
 struct Recompiler
 {
     // Enforce In-order Execution of I/O constant for quick comparison
@@ -34,8 +45,17 @@ struct Recompiler
     std::string out;
     size_t cppFileIndex = 0;
     RecompilerConfig config;
+    RecompilerStats stats;
 
     bool LoadConfig(const std::string_view& configFilePath);
+
+    // Scan code sections for CRT save/restore prologues when TOML omits addresses.
+    void AutoDetectSaveRestoreHelpers();
+
+    // Ensure output directory exists and required config fields are present.
+    bool ValidateConfig();
+
+    void WriteReport() const;
 
     template<class... Args>
     void print(fmt::format_string<Args...> fmt, Args&&... args)
