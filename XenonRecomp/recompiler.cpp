@@ -2649,8 +2649,10 @@ bool Recompiler::Recompile(const Function& fn)
             println("\t// {}", insn.op_str);
 #if 1
             if (*data != 0)
+            {
                 fmt::println("Unable to decode instruction {:X} at {:X}", *data, base);
                 ++stats.decodeFailures;
+            }
 #endif
         }
         else
@@ -2672,8 +2674,10 @@ bool Recompiler::Recompile(const Function& fn)
 
 #if 0
     if (insn.opcode == nullptr || (insn.opcode->id != PPC_INST_B && insn.opcode->id != PPC_INST_BCTR && insn.opcode->id != PPC_INST_BLR))
+    {
         fmt::println("Function at {:X} ends prematurely with instruction {} at {:X}", fn.base, insn.opcode != nullptr ? insn.opcode->name : "INVALID", base - 4);
         ++stats.prematureFunctionEnds;
+    }
 #endif
 
     println("}}\n");
