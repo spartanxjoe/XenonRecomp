@@ -37,15 +37,16 @@ void RecompilerConfig::Load(const std::string_view& configFilePath)
         saveVmx64Address = main["savevmx_64_address"].value_or(0u);
         longJmpAddress = main["longjmp_address"].value_or(0u);
         setJmpAddress = main["setjmp_address"].value_or(0u);
+        autoDetectSaveRestore = main["auto_detect_save_restore"].value_or(true);
+        writeReport = main["write_report"].value_or(true);
 
-        if (restGpr14Address == 0) fmt::println("ERROR: __restgprlr_14 address is unspecified");
-        if (saveGpr14Address == 0) fmt::println("ERROR: __savegprlr_14 address is unspecified");
-        if (restFpr14Address == 0) fmt::println("ERROR: __restfpr_14 address is unspecified");
-        if (saveFpr14Address == 0) fmt::println("ERROR: __savefpr_14 address is unspecified");
-        if (restVmx14Address == 0) fmt::println("ERROR: __restvmx_14 address is unspecified");
-        if (saveVmx14Address == 0) fmt::println("ERROR: __savevmx_14 address is unspecified");
-        if (restVmx64Address == 0) fmt::println("ERROR: __restvmx_64 address is unspecified");
-        if (saveVmx64Address == 0) fmt::println("ERROR: __savevmx_64 address is unspecified");
+        // Missing rest/save addresses are filled by AutoDetectSaveRestoreHelpers() after the XEX loads.
+        // Hard errors for still-missing fields happen in ValidateConfig().
+
+        if (filePath.empty())
+            fmt::println("ERROR: main.file_path is unspecified");
+        if (outDirectoryPath.empty())
+            fmt::println("ERROR: main.out_directory_path is unspecified");
 
         if (auto functionsArray = main["functions"].as_array())
         {

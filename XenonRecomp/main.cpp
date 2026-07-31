@@ -6,7 +6,11 @@ int main(int argc, char* argv[])
 #ifndef XENON_RECOMP_CONFIG_FILE_PATH
     if (argc < 3)
     {
-        printf("Usage: XenonRecomp [input TOML file path] [PPC context header file path]");
+        printf("Usage: XenonRecomp [input TOML file path] [PPC context header file path]\n");
+        printf("       XenonRecomp [Xenia PPC testing bin directory] [PPC context header] [output directory]\n");
+        printf("\n");
+        printf("XenonRecomp converts Xbox 360 XEX code to C++. It does not provide a runtime.\n");
+        printf("See CONTRIBUTING.md and the README for scope, config auto-detect, and next steps.\n");
         return EXIT_SUCCESS;
     }
 #endif
