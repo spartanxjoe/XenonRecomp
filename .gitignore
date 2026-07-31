@@ -21,6 +21,9 @@ mono_crash.*
 /out/
 /cmake-build-*/
 
+# Local game corpora / KPI harness (not for upstream)
+/burstlimit_test/
+
 # Build results
 [Dd]ebug/
 [Dd]ebugPublic/
