@@ -3,6 +3,7 @@
 struct RecompilerSwitchTable
 {
     uint32_t r;
+    uint32_t defaultLabel = 0; // optional; used by switch-aware function analysis
     std::vector<uint32_t> labels;
 };
 

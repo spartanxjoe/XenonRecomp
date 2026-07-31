@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cassert>
 #include <byteswap.h>
+#include <unordered_set>
 
 size_t Function::SearchBlock(size_t address) const
 {
@@ -38,7 +39,8 @@ size_t Function::SearchBlock(size_t address) const
     return -1;
 }
 
-Function Function::Analyze(const void* code, size_t size, size_t base)
+Function Function::Analyze(const void* code, size_t size, size_t base,
+                           const AnalyzerSwitchTableMap* switchMap)
 {
     Function fn{ base, 0 };
 
@@ -58,6 +60,11 @@ Function Function::Analyze(const void* code, size_t size, size_t base)
     std::vector<size_t> blockStack{};
     blockStack.reserve(32);
     blockStack.emplace_back();
+
+    // Set when the walker pushes switch-label successor blocks via the
+    // switchMap. When set, the end-of-Analyze discontinuity erase is
+    // skipped — see the comment on the discontinuity pass below for why.
+    bool switchAwareTermination = false;
 
     #define RESTORE_DATA() if (!blockStack.empty()) data = (dataStart + ((blocks[blockStack.back()].base + blocks[blockStack.back()].size) / sizeof(*data))) - 1; // continue adds one
 
@@ -182,6 +189,66 @@ Function Function::Analyze(const void* code, size_t size, size_t base)
                 {
                     // 5th bit of BO tells cpu to ignore the counter, which is a blr/bctr otherwise it's conditional
                     const bool conditional = !(PPC_BO(instruction) & 0x10);
+
+                    // Switch-aware branch: when this is an unconditional
+                    // bctr (xop 528) at a known-switch site, push every
+                    // label (plus the default) as a successor block
+                    // instead of terminating without successors.
+                    //
+                    // Without this branch, an unconditional bctr pops
+                    // the current block and adds no new blocks, so the
+                    // walker never reaches the switch-dispatched code.
+                    // The discontinuity pass at the end of this function
+                    // then erases every block past the first address
+                    // gap — which for a switch-dispatched function is
+                    // immediately after bctr+4, sweeping all label
+                    // blocks away. Downstream consumers (e.g., a
+                    // recompiler's "label in fn.base..fn.base+fn.size"
+                    // boundary check) then mis-flag the labels as out
+                    // of function range.
+                    //
+                    // Two guards mirror the existing pre-base-branch
+                    // handling for unconditional `b` (see the "Branches
+                    // before base are just tail calls" note above):
+                    //
+                    //   label < base:         skip. Labels that point
+                    //     before the function base are either malformed
+                    //     TOML entries or tail-call-style jumps; they
+                    //     do not extend `fn.size`.
+                    //
+                    //   label >= base + size: skip. Labels outside the
+                    //     caller's analysis window cannot be walked
+                    //     safely; emplacing them here would compute an
+                    //     out-of-buffer `data` pointer at the next
+                    //     RESTORE_DATA.
+                    if (!conditional && xop == 528 && switchMap)
+                    {
+                        auto it = switchMap->find(addr);
+                        if (it != switchMap->end())
+                        {
+                            switchAwareTermination = true;
+                            auto pushLabel = [&](uint32_t label)
+                            {
+                                if (label < base) return;
+                                if (label >= base + size) return;
+                                if (fn.SearchBlock(label) == -1)
+                                {
+                                    const size_t lBase = label - base;
+                                    blocks.emplace_back(lBase, 0);
+                                    DEBUG(blocks.back().parent = blockBase);
+                                    blockStack.emplace_back(blocks.size() - 1);
+                                }
+                            };
+                            for (uint32_t label : it->second.labels)
+                            {
+                                pushLabel(label);
+                            }
+                            pushLabel(it->second.defaultLabel);
+                            RESTORE_DATA();
+                            continue;
+                        }
+                    }
+
                     if (conditional)
                     {
                         // right block's just going to return
@@ -210,7 +277,12 @@ Function Function::Analyze(const void* code, size_t size, size_t base)
         }
     }
 
-    // Sort and invalidate discontinuous blocks
+    // Sort and invalidate discontinuous blocks.
+    //
+    // Switch-aware path: jump-table *data* creates a real gap between the
+    // bctr block and case labels. We must keep blocks that start at known
+    // switch labels/defaults, but still drop unrelated discontinuous
+    // tails (otherwise fn.size can swallow the rest of .text).
     if (blocks.size() > 1)
     {
         std::sort(blocks.begin(), blocks.end(), [](const Block& a, const Block& b)
@@ -218,21 +290,57 @@ Function Function::Analyze(const void* code, size_t size, size_t base)
             return a.base < b.base;
         });
 
-        size_t discontinuity = -1;
-        for (size_t i = 0; i < blocks.size() - 1; i++)
+        std::unordered_set<size_t> protectedBases; // offsets from fn.base
+        if (switchAwareTermination && switchMap)
         {
-            if (blocks[i].base + blocks[i].size >= blocks[i + 1].base)
+            for (const auto& [bctrVa, tab] : *switchMap)
             {
-                continue;
+                if (bctrVa < base || bctrVa >= base + size)
+                    continue;
+                for (uint32_t label : tab.labels)
+                {
+                    if (label >= base && label < base + size)
+                        protectedBases.insert(label - base);
+                }
+                if (tab.defaultLabel >= base && tab.defaultLabel < base + size)
+                    protectedBases.insert(tab.defaultLabel - base);
             }
-
-            discontinuity = i + 1;
-            break;
         }
 
-        if (discontinuity != -1)
+        if (!switchAwareTermination)
         {
-            blocks.erase(blocks.begin() + discontinuity, blocks.end());
+            size_t discontinuity = -1;
+            for (size_t i = 0; i < blocks.size() - 1; i++)
+            {
+                if (blocks[i].base + blocks[i].size >= blocks[i + 1].base)
+                    continue;
+
+                discontinuity = i + 1;
+                break;
+            }
+
+            if (discontinuity != -1)
+                blocks.erase(blocks.begin() + discontinuity, blocks.end());
+        }
+        else
+        {
+            // Keep continuous runs; across gaps keep only protected label blocks
+            // and blocks continuous with a kept protected block.
+            std::vector<Block> kept;
+            kept.reserve(blocks.size());
+            kept.push_back(blocks[0]);
+            for (size_t i = 1; i < blocks.size(); ++i)
+            {
+                const auto& prev = kept.back();
+                const auto& cur = blocks[i];
+                const bool continuous = prev.base + prev.size >= cur.base;
+                const bool isProtected = protectedBases.count(cur.base) != 0;
+                if (continuous || isProtected)
+                    kept.push_back(cur);
+                // else: drop discontinuous non-label block (and anything that
+                // only chained from it will also fail continuity/protect).
+            }
+            blocks = std::move(kept);
         }
     }
 
