@@ -1653,6 +1653,18 @@ bool Recompiler::Recompile(
             println("\t{}.compare<int32_t>({}.s32, 0, {});", cr(0), r(insn.operands[0]), xer());
         break;
 
+    // PPC 405/Xenon: multiply-accumulate halfwords into RT (low 32 bits).
+    // macchwu: high halfwords unsigned; maclhwu: low halfwords unsigned.
+    case PPC_INST_MACCHWU:
+        println("\t{}.u64 = uint32_t({}.u32 + uint32_t(uint16_t({}.u32 >> 16)) * uint32_t(uint16_t({}.u32 >> 16)));",
+            r(insn.operands[0]), r(insn.operands[0]), r(insn.operands[1]), r(insn.operands[2]));
+        break;
+
+    case PPC_INST_MACLHWU:
+        println("\t{}.u64 = uint32_t({}.u32 + uint32_t(uint16_t({}.u32)) * uint32_t(uint16_t({}.u32)));",
+            r(insn.operands[0]), r(insn.operands[0]), r(insn.operands[1]), r(insn.operands[2]));
+        break;
+
     case PPC_INST_MULLD:
         println("\t{}.s64 = {}.s64 * {}.s64;", r(insn.operands[0]), r(insn.operands[1]), r(insn.operands[2]));
         break;
@@ -2111,7 +2123,9 @@ bool Recompiler::Recompile(
         println("\tsimde_mm_store_si128((simde__m128i*){}.u8, simde_mm_and_si128(simde_mm_load_si128((simde__m128i*){}.u8), simde_mm_load_si128((simde__m128i*){}.u8)));", v(insn.operands[0]), v(insn.operands[1]), v(insn.operands[2]));
         break;
 
+    case PPC_INST_VANDC:
     case PPC_INST_VANDC128:
+        // andnot(a,b) == b & ~a; PPC vandc VD,VA,VB is VA & ~VB → args ordered VB, VA for andnot
         println("\tsimde_mm_store_si128((simde__m128i*){}.u8, simde_mm_andnot_si128(simde_mm_load_si128((simde__m128i*){}.u8), simde_mm_load_si128((simde__m128i*){}.u8)));", v(insn.operands[0]), v(insn.operands[2]), v(insn.operands[1]));
         break;
 
@@ -2387,6 +2401,12 @@ bool Recompiler::Recompile(
     case PPC_INST_VPKSHUS:
     case PPC_INST_VPKSHUS128:
         println("\tsimde_mm_store_si128((simde__m128i*){}.u8, simde_mm_packus_epi16(simde_mm_load_si128((simde__m128i*){}.s16), simde_mm_load_si128((simde__m128i*){}.s16)));", v(insn.operands[0]), v(insn.operands[2]), v(insn.operands[1]));
+        break;
+
+    case PPC_INST_VPKSWSS:
+    case PPC_INST_VPKSWSS128:
+        // Pack signed 32-bit → signed 16-bit with signed saturation (vector endian: VB then VA).
+        println("\tsimde_mm_store_si128((simde__m128i*){}.u8, simde_mm_packs_epi32(simde_mm_load_si128((simde__m128i*){}.s32), simde_mm_load_si128((simde__m128i*){}.s32)));", v(insn.operands[0]), v(insn.operands[2]), v(insn.operands[1]));
         break;
 
     case PPC_INST_VREFP:

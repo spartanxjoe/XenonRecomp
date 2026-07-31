@@ -1,0 +1,8 @@
+﻿AUTO: __restgprlr_14 = 0x8247DD50 (1 match)
+AUTO: __savegprlr_14 = 0x8247DD00 (1 match)
+AUTO: __restfpr_14 = 0x8247EE8C (1 match)
+AUTO: __savefpr_14 = 0x8247EE40 (1 match)
+AUTO: __restvmx_14 = 0x8247F318 (1 match)
+AUTO: __savevmx_14 = 0x8247F080 (1 match)
+AUTO: __restvmx_64 = 0x8247F3AC (1 match)
+AUTO: __savevmx_64 = 0x8247F114 (1 match)
