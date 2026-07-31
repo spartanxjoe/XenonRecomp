@@ -1,0 +1,19 @@
+{
+  "function_count": 21124,
+  "switch_table_count": 0,
+  "unrecognized_instructions": 9819,
+  "decode_failures": 0,
+  "switch_outside_function": 0,
+  "premature_function_ends": 0,
+  "restgprlr_14": "0x8247DD50",
+  "savegprlr_14": "0x8247DD00",
+  "restfpr_14": "0x8247EE8C",
+  "savefpr_14": "0x8247EE40",
+  "restvmx_14": "0x8247F318",
+  "savevmx_14": "0x8247F080",
+  "restvmx_64": "0x8247F3AC",
+  "savevmx_64": "0x8247F114",
+  "notes": [
+    "switch tables: 0, mapped to bctr: 0"
+  ]
+}
